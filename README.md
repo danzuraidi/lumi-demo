@@ -1,6 +1,6 @@
 # Lumi — Solar Sales Dashboard (Demo)
 
-> **Live demo:** _enabling GitHub Pages — link will appear here._
+> **Live demo:** **https://danzuraidi.github.io/lumi-demo/**
 >
 > A single-file, browser-based sales & proposal tool for residential and commercial
 > solar in the Malaysian market. This is a **fully sanitized demo** — all pricing,
