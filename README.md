@@ -6,8 +6,7 @@
 > solar in the Malaysian market. This is a **fully sanitized demo** — all pricing,
 > branding, and customer data are placeholders.
 
-<!-- Add a screenshot: save one to docs/screenshot.png and uncomment the line below -->
-<!-- ![Lumi Dashboard](docs/screenshot.png) -->
+![Lumi proposal builder](docs/screenshot.png)
 
 ## What it does
 
