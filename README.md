@@ -10,8 +10,6 @@
 
 ## Why I built this
 
-> _Personalize this section — it's your story, and it's the part employers remember._
-
 I work in solar sales, not software. Quoting and proposals ate hours of manual work,
 so I taught myself enough to build a tool that does it in minutes — bill in, costed
 proposal out. Lumi is the result: a working application I designed, built, and use.
