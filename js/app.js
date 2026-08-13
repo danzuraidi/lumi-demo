@@ -31,7 +31,541 @@
     window.pdfjsLib={ GlobalWorkerOptions:{ workerSrc:'' },
       getDocument:function(){ notice(); return { promise: Promise.reject(new Error('PDF parsing disabled in demo build')) }; } };
   }
+  if(typeof window.docx==='undefined'){
+    window.docx=new Proxy(function(){}, {
+      get:function(t,p){ if(p==='Packer') return {toBlob:function(){notice();return Promise.resolve(new Blob());},toBuffer:function(){notice();return Promise.resolve(new ArrayBuffer(0));}}; return window.docx; },
+      construct:function(){ return {}; }, apply:function(){ return {}; } });
+  }
 })();
+
+/* ── section break ── */
+
+(function(){
+  const now = new Date();
+  const y = now.getFullYear(), m = String(now.getMonth()+1).padStart(2,'0'), d = String(now.getDate()).padStart(2,'0');
+  const dtEl = document.getElementById('ss-survey-date');
+  if(dtEl) dtEl.textContent = d+'/'+m+'/'+y;
+})();
+
+// ── Unified Formatting Helpers ─────────────────────────────────
+function fmt(n, dp = 2) {
+  if (n === null || isNaN(n)) return "—";
+  return n.toLocaleString("en-MY", { minimumFractionDigits: dp, maximumFractionDigits: dp });
+}
+
+function fmtInt(n) {
+  if (n === null || isNaN(n)) return "—";
+  return Math.round(n).toLocaleString("en-MY");
+}
+
+// fmtRM formats as integer string without prepending "RM " (used in capex calculations)
+function fmtRM(n) {
+  return fmtInt(n);
+}
+
+// fmtRMWithSymbol formats as integer string and prepends "RM " (used in proposal slides)
+function fmtRMWithSymbol(n) {
+  if (n === null || isNaN(n)) return "—";
+  return "RM " + fmtInt(n);
+}
+
+function pbFmt(n, dec = 0) {
+  return fmt(n, dec);
+}
+
+function pbFmtRM(n, dec = 0) {
+  if (n === null || isNaN(n)) return "—";
+  return "RM " + pbFmt(n, dec);
+}
+
+function ssPill(el, name){
+  document.querySelectorAll('#pane-survey .ss-pill input[name="'+name+'"]').forEach(r=>{
+    r.closest('.ss-pill').classList.remove('active');
+  });
+  el.classList.add('active');
+}
+
+function ssHandleFiles(files){
+  const grid = document.getElementById('ss-preview-grid');
+  const allowed = 10 - grid.children.length;
+  Array.from(files).slice(0, allowed).forEach(file=>{
+    const item = document.createElement('div');
+    item.className = 'ss-preview-item';
+    if(file.type.startsWith('image/')){
+      const img = document.createElement('img');
+      const reader = new FileReader();
+      reader.onload = e => img.src = e.target.result;
+      reader.readAsDataURL(file);
+      item.appendChild(img);
+    } else {
+      item.innerHTML = '<div style="height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:8px;text-align:center;gap:4px"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="1.5"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/></svg><span style="font-size:9px;color:var(--ink-mute);word-break:break-all;">'+file.name.substring(0,18)+'</span></div>';
+    }
+    const del = document.createElement('button');
+    del.className = 'ss-preview-del';
+    del.textContent = '×';
+    del.onclick = () => item.remove();
+    item.appendChild(del);
+    grid.appendChild(item);
+  });
+}
+
+/* ── section break ── */
+
+(function(){
+  // ── Mode switch (Preliminary Site Survey ⇄ Site Info) ──
+  window.ssSetMode = function(mode){
+    var isSurvey = mode === 'survey';
+    var sv = document.getElementById('ss-mode-survey');
+    var si = document.getElementById('ss-mode-siteinfo');
+    if(sv) sv.style.display = isSurvey ? '' : 'none';
+    if(si) si.style.display = isSurvey ? 'none' : '';
+    var bS = document.getElementById('ss-msbtn-survey'), bI = document.getElementById('ss-msbtn-siteinfo');
+    if(bS) bS.classList.toggle('active', isSurvey);
+    if(bI) bI.classList.toggle('active', !isSurvey);
+    if(!isSurvey){ if(!_siInited) siInit(); siRender(); }
+  };
+
+  // ── Storage / request numbering ──
+  var SI_KEY  = 'lumi_siteinfo_log_v1';
+  var SI_BASE = { 2026: 90 };        // R-2026-0090 already issued → next 0091
+  var siAerial = null;               // dataURL of uploaded aerial
+  var siBill = null;                 // { type, dataURL|arrayBuffer, name, pages } — appended to exports
+  var _siInited = false;
+
+  function siLoadLog(){ try{ return JSON.parse(localStorage.getItem(SI_KEY) || '[]'); }catch(e){ return []; } }
+  function siSaveLog(a){ localStorage.setItem(SI_KEY, JSON.stringify(a)); }
+  function siNextNo(y){
+    var mx = SI_BASE[y] || 0;
+    siLoadLog().forEach(function(r){ var m = /^R-(\d{4})-(\d+)$/.exec(r.id || ''); if(m && +m[1] === y) mx = Math.max(mx, +m[2]); });
+    return mx + 1;
+  }
+  function siNextId(){ var y = new Date().getFullYear(); return 'R-' + y + '-' + String(siNextNo(y)).padStart(4, '0'); }
+
+  var MONTHS = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+  function siFmtDate(iso){
+    if(!iso) return '—';
+    var p = iso.split('-'); if(p.length !== 3) return iso;
+    return String(+p[2]) + ' ' + MONTHS[+p[1]-1] + ', ' + p[0];
+  }
+  function siToday(){ return new Date().toISOString().slice(0,10); }
+  function siEsc(s){ return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+  function V(id){ var el = document.getElementById(id); return el ? el.value.trim() : ''; }
+
+  function siGpsUrl(gps){
+    var g = (gps||'').trim(); if(!g) return '';
+    return 'https://www.google.com/maps?q=' + encodeURIComponent(g);
+  }
+
+  // ── Init ──
+  window.siInit = function(){
+    var idEl = document.getElementById('si-reqid'), dtEl = document.getElementById('si-reqdate');
+    if(idEl && !idEl.value) idEl.value = siNextId();
+    if(dtEl && !dtEl.value) dtEl.value = siToday();
+    siUpdateTracker();
+    _siInited = true;
+  };
+  function siUpdateTracker(){
+    var c = document.getElementById('si-tk-count'), n = document.getElementById('si-tk-current');
+    if(c) c.textContent = siLoadLog().length;
+    if(n) n.textContent = siNextId();
+  }
+
+  // ── Copy field to clipboard ──
+  window.siCopy = function(id, btn){
+    var el = document.getElementById(id); if(!el) return;
+    var txt = el.value || '';
+    var done = function(){ if(btn){ var o = btn.textContent; btn.textContent = '✓'; btn.style.color = '#16A34A'; setTimeout(function(){ btn.textContent = o; btn.style.color=''; }, 900); } };
+    if(navigator.clipboard && navigator.clipboard.writeText){ navigator.clipboard.writeText(txt).then(done, function(){ el.select(); document.execCommand('copy'); done(); }); }
+    else { el.select(); document.execCommand('copy'); done(); }
+  };
+
+  // ── Image upload ──
+  window.siLoadImg = function(file){
+    if(!file || !/^image\//.test(file.type)){ alert('Please choose an image file (PNG or JPG).'); return; }
+    var r = new FileReader();
+    r.onload = function(e){
+      siAerial = e.target.result;
+      var t = document.getElementById('si-img-thumb'); if(t) t.src = siAerial;
+      document.getElementById('si-drop-empty').style.display = 'none';
+      document.getElementById('si-drop-filled').style.display = '';
+      siRender();
+    };
+    r.readAsDataURL(file);
+  };
+  window.siRemoveImg = function(evt){
+    if(evt) evt.stopPropagation();
+    siAerial = null;
+    document.getElementById('si-img-input').value = '';
+    document.getElementById('si-drop-empty').style.display = '';
+    document.getElementById('si-drop-filled').style.display = 'none';
+    siRender();
+  };
+
+  // ── TNB bill attachment (PDF or image) — appended to exports ──
+  function siShowBill(label){
+    document.getElementById('si-bill-name').textContent = label;
+    document.getElementById('si-bill-empty').style.display = 'none';
+    document.getElementById('si-bill-filled').style.display = '';
+  }
+  window.siLoadBill = function(file){
+    if(!file) return;
+    var isPdf = /pdf$/i.test(file.type) || /\.pdf$/i.test(file.name);
+    var isImg = /^image\//.test(file.type);
+    if(!isPdf && !isImg){ alert('Please upload a PDF or image of the TNB bill.'); return; }
+    var r = new FileReader();
+    r.onload = function(e){
+      if(isImg){
+        siBill = { type: 'image', dataURL: e.target.result, name: file.name, pages: 1 };
+        siShowBill(file.name + '  ·  image');
+      } else {
+        var ab = e.target.result;
+        siBill = { type: 'pdf', arrayBuffer: ab, name: file.name, pages: null };
+        siShowBill(file.name);
+        if(typeof pdfjsLib !== 'undefined'){
+          pdfjsLib.getDocument({ data: ab.slice(0) }).promise.then(function(pd){
+            siBill.pages = pd.numPages; siShowBill(file.name + '  ·  ' + pd.numPages + ' page' + (pd.numPages===1?'':'s'));
+          }).catch(function(){});
+        }
+      }
+    };
+    if(isImg) r.readAsDataURL(file); else r.readAsArrayBuffer(file);
+  };
+  window.siRemoveBill = function(evt){
+    if(evt) evt.stopPropagation();
+    siBill = null;
+    document.getElementById('si-bill-input').value = '';
+    document.getElementById('si-bill-empty').style.display = '';
+    document.getElementById('si-bill-filled').style.display = 'none';
+  };
+  // Rasterise the bill into page images (1 per PDF page, or the single image)
+  function siBillToImages(scale){
+    scale = scale || 2;
+    if(!siBill) return Promise.resolve([]);
+    if(siBill.type === 'image'){
+      return new Promise(function(res){
+        var im = new Image();
+        im.onload = function(){ res([{ dataURL: siBill.dataURL, w: im.naturalWidth, h: im.naturalHeight, png: /image\/png/i.test(siBill.dataURL) }]); };
+        im.onerror = function(){ res([]); };
+        im.src = siBill.dataURL;
+      });
+    }
+    if(typeof pdfjsLib === 'undefined') return Promise.reject(new Error('PDF.js renderer not loaded — check internet.'));
+    return pdfjsLib.getDocument({ data: siBill.arrayBuffer.slice(0) }).promise.then(function(pd){
+      var out = [], chain = Promise.resolve();
+      var n = pd.numPages;
+      for(var i = 1; i <= n; i++){ (function(pageNum){
+        chain = chain.then(function(){ return pd.getPage(pageNum); }).then(function(page){
+          var vp = page.getViewport({ scale: scale });
+          var c = document.createElement('canvas'); c.width = vp.width; c.height = vp.height;
+          return page.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise.then(function(){
+            out.push({ dataURL: c.toDataURL('image/jpeg', 0.92), w: vp.width, h: vp.height, png: false });
+          });
+        });
+      })(i); }
+      return chain.then(function(){ return out; });
+    });
+  }
+  // Add one A4 page to a jsPDF with the image fitted (aspect-preserved, centred)
+  function siAddImgPage(pdf, im){
+    pdf.addPage('a4', 'portrait');
+    var PW = 210, PH = 297, M = 8, maxW = PW - 2*M, maxH = PH - 2*M;
+    var arImg = im.w / im.h, arBox = maxW / maxH, dW, dH;
+    if(arImg > arBox){ dW = maxW; dH = maxW / arImg; } else { dH = maxH; dW = maxH * arImg; }
+    pdf.addImage(im.dataURL, im.png ? 'PNG' : 'JPEG', (PW - dW)/2, (PH - dH)/2, dW, dH, undefined, 'FAST');
+  }
+
+  // ── Company letterhead (shared by preview) ──
+  var CO = {
+    name: 'Solar Sdn Bhd (123456789012 (1234567-A))',
+    addr: 'Unit 8-2, Menara Impian, Jalan Perdana 5, 47810 Petaling Jaya, Selangor, Malaysia',
+    tel:  '+60 3-0000 0000', email: 'hello@solar.example', web: 'www.solar.example'
+  };
+
+  // ── Live preview render ──
+  window.siRender = function(){
+    var doc = document.getElementById('si-doc'); if(!doc) return;
+    var client  = V('si-client'), ptype = V('si-ptype'), pcat = V('si-pcat');
+    var address = V('si-address'), contact = V('si-contact'), tnb = V('si-tnb');
+    var phase   = V('si-phase'), roof = V('si-roof'), storeys = V('si-storeys');
+    var gps     = V('si-gps'), figcap = V('si-figcap'), notes = V('si-notes');
+    var reqid   = V('si-reqid'), reqdate = V('si-reqdate'), status = V('si-status');
+    var propStr = ptype ? (ptype + (pcat ? ' (' + pcat + ')' : '')) : '—';
+    var addrHtml = address ? siEsc(address).replace(/\n/g,'<br>') : '—';
+    var gpsUrl = siGpsUrl(gps);
+
+    var hint = document.getElementById('si-gps-hint');
+    if(hint) hint.innerHTML = gps ? ('→ <a href="'+siEsc(gpsUrl)+'" target="_blank" rel="noopener" style="color:var(--accent);">'+siEsc(gpsUrl)+'</a>') : 'Paste “lat, lng” — a Google Maps link is generated automatically.';
+
+    var logo = (typeof QG_LOGO !== 'undefined') ? QG_LOGO : '';
+    function kv(k,v){ return '<tr><td class="k">'+k+'</td><td class="v">'+v+'</td></tr>'; }
+
+    var figHtml = siAerial
+      ? '<div class="d-fig"><img src="'+siAerial+'"></div><p class="d-figcap">Figure 2.1 — '+siEsc(figcap||'')+'</p>'
+      : '<div class="d-fig-empty">Aerial image not attached — upload a satellite screenshot above.</div>';
+
+    doc.innerHTML =
+      (logo ? '<div class="d-lh"><img src="'+logo+'" alt="Solar"><div class="d-co"><b>'+siEsc(CO.name)+'</b><br>'+siEsc(CO.addr)+'<br><b>T</b> '+siEsc(CO.tel)+' &nbsp; <b>E</b> '+siEsc(CO.email)+' &nbsp; '+siEsc(CO.web)+'</div></div>' : '') +
+      '<h1 class="d-title">TECHNICAL PROPOSAL ASSESSMENT</h1>' +
+      '<p class="d-sub">Solar Proposal Intake &amp; Site Specifications</p>' +
+      '<div class="d-track"><span>Request Date: <b>'+siFmtDate(reqdate)+'</b></span><span>Request ID: <b>'+siEsc(reqid||'—')+'</b></span><span>Status: <b>'+siEsc(status||'—')+'</b></span></div>' +
+      '<div class="d-h"><span>01</span> Client &amp; Property Overview</div>' +
+      '<table class="d-tbl">' +
+        kv('Client Name', siEsc(client||'—')) +
+        kv('Property Type', siEsc(propStr)) +
+        kv('Installation Address', addrHtml) +
+        kv('Contact Number', siEsc(contact||'N/A')) +
+        kv('TNB Account No.', siEsc(tnb||'—')) +
+        kv('Supply Phase', siEsc(phase||'—')) +
+        kv('Roof Structure Type', siEsc(roof||'—')) +
+        kv('Storeys', siEsc(storeys||'—')) +
+      '</table>' +
+      '<div class="d-h"><span>02</span> Site Location &amp; Aerial Analysis</div>' +
+      '<p class="d-gps">GPS Coordinates: '+(gps ? siEsc(gps)+' &nbsp; <a href="'+siEsc(gpsUrl)+'">(View on Google Maps)</a>' : '—')+'</p>' +
+      figHtml +
+      '<div class="d-h"><span>03</span> Notes</div>' +
+      '<div class="d-notes">'+(notes ? siEsc(notes) : '—')+'</div>' +
+      '<div class="d-foot">Confidential &nbsp;|&nbsp; Solar Operations Team</div>';
+
+    siFitPreview();
+  };
+
+  // Scale the 794px document down to fit its column on narrow screens
+  function siFitPreview(){
+    var wrap = document.getElementById('si-preview-wrap'), doc = document.getElementById('si-doc');
+    if(!wrap || !doc) return;
+    var avail = wrap.clientWidth - 44; // minus padding
+    var scale = Math.min(1, avail / 794);
+    doc.style.transform = scale < 1 ? 'scale('+scale+')' : 'none';
+    doc.style.marginBottom = scale < 1 ? (-(1123 * (1 - scale))) + 'px' : '0';
+  }
+  window.addEventListener('resize', function(){ if(_siInited) siFitPreview(); });
+
+  // ── Log a request on export ──
+  function siLogRequest(){
+    var log = siLoadLog();
+    var id = V('si-reqid') || siNextId();
+    var entry = { id: id, client: V('si-client'), type: V('si-ptype')+' / '+V('si-pcat'), date: V('si-reqdate'), status: V('si-status'), logged: new Date().toISOString() };
+    // de-dupe by id: replace if same id already logged, else push
+    var i = log.findIndex(function(r){ return r.id === id; });
+    if(i >= 0) log[i] = entry; else log.push(entry);
+    siSaveLog(log);
+    // advance the visible Request ID to the next number
+    var idEl = document.getElementById('si-reqid'); if(idEl) idEl.value = siNextId();
+    siUpdateTracker(); siRender();
+  }
+
+  function siFileBase(){
+    var c = V('si-client').replace(/[^\w\s-]/g,'').trim().replace(/\s+/g,'_');
+    var id = V('si-reqid').replace(/[^\w-]/g,'');
+    return (c ? c + '_' : '') + (id || 'Site_Info');
+  }
+
+  // ── Export PDF (html2canvas → jsPDF, multi-page safe) ──
+  window.siExportPDF = function(btn){
+    if(typeof window.jspdf === 'undefined' || typeof html2canvas === 'undefined'){ alert('PDF libraries not loaded.'); return; }
+    var doc = document.getElementById('si-doc');
+    var prevT = doc.style.transform, prevM = doc.style.marginBottom;
+    doc.style.transform = 'none'; doc.style.marginBottom = '0';   // capture at full size
+    var orig = btn.textContent; btn.disabled = true; btn.textContent = '⏳ Generating PDF…';
+    var restore = function(){ doc.style.transform = prevT; doc.style.marginBottom = prevM; btn.disabled = false; btn.textContent = orig; };
+    html2canvas(doc, { scale: 3, backgroundColor: '#ffffff', useCORS: true, logging: false }).then(function(canvas){
+      var pdf = new window.jspdf.jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4', compress: true });
+      var imgW = 210, imgH = canvas.height * imgW / canvas.width;
+      var img = canvas.toDataURL('image/png');
+      var pos = 0, left = imgH;
+      pdf.addImage(img, 'PNG', 0, pos, imgW, imgH, undefined, 'SLOW'); left -= 297;
+      while(left > 0.5){ pos -= 297; pdf.addPage('a4','portrait'); pdf.addImage(img, 'PNG', 0, pos, imgW, imgH, undefined, 'SLOW'); left -= 297; }
+      // Append the TNB bill (page 2+) if attached
+      if(siBill){ btn.textContent = '⏳ Adding TNB bill…'; }
+      return siBillToImages(2).then(function(imgs){
+        imgs.forEach(function(im){ siAddImgPage(pdf, im); });
+        pdf.save(siFileBase() + '_Site_Info.pdf');
+        restore(); siLogRequest();
+      });
+    }).catch(function(e){
+      restore(); alert('PDF export failed: ' + (e && e.message ? e.message : e));
+    });
+  };
+
+  // ── Export editable Word (.docx) via the docx UMD lib (reuses QG helpers) ──
+  window.siExportDOCX = function(btn){
+    if(typeof qgLoadDocxLib !== 'function'){ alert('Word library helper unavailable.'); return; }
+    var orig = btn.textContent; btn.disabled = true; btn.textContent = '⏳ Building Word…';
+    var d;
+    qgLoadDocxLib().then(function(lib){
+      d = lib;
+      var jobs = [];
+      var logoJob = (typeof QG_LOGO !== 'undefined' && QG_LOGO) ? qgDataUrlToPng(QG_LOGO) : Promise.resolve(null);
+      var aerialJob = siAerial ? qgDataUrlToPng(siAerial) : Promise.resolve(null);
+      return Promise.all([logoJob, aerialJob]);
+    }).then(function(imgs){
+      var logo = imgs[0], aerial = imgs[1];
+      var F = 'Arial';
+      var PCT = d.WidthType.PERCENTAGE;
+      function T(t,o){ return new d.TextRun(Object.assign({ text: t, font: F, size: 20 }, o||{})); }
+      function P(kids,o){ return new d.Paragraph(Object.assign({ children: Array.isArray(kids)?kids:[kids] }, o||{})); }
+      var NB = { style: d.BorderStyle.NONE, size: 0, color: 'FFFFFF' };
+      var LN = { style: d.BorderStyle.SINGLE, size: 4, color: 'E3DDD0' };
+
+      // Letterhead header (repeats each page)
+      var headerKids = [];
+      var coParas = [
+        [T(CO.name, { bold: true, size: 15 })],
+        [T(CO.addr, { size: 14 })],
+        [T('T ', { bold: true, size: 14, color: 'F37021' }), T(CO.tel + '    ', { size: 14 }), T('E ', { bold: true, size: 14, color: 'F37021' }), T(CO.email + '    ', { size: 14 }), T(CO.web, { size: 14 })]
+      ].map(function(runs){ return new d.Paragraph({ children: runs, spacing: { after: 20 } }); });
+      if(logo){
+        var lw = 130, lh = Math.round(130 * logo.h / logo.w);
+        headerKids.push(new d.Table({ width: { size: 100, type: PCT },
+          borders: { top: NB, bottom: NB, left: NB, right: NB, insideHorizontal: NB, insideVertical: NB },
+          rows: [ new d.TableRow({ children: [
+            new d.TableCell({ children: [P(new d.ImageRun({ data: logo.bytes, transformation: { width: lw, height: lh } }))], borders: { top:NB,bottom:NB,left:NB,right:NB }, width: { size: 42, type: PCT } }),
+            new d.TableCell({ children: coParas, borders: { top:NB,bottom:NB,left:NB,right:NB }, width: { size: 58, type: PCT } })
+          ]}) ] }));
+      } else { headerKids = coParas; }
+      headerKids.push(new d.Paragraph({ children: [], spacing: { after: 40 }, border: { bottom: { style: d.BorderStyle.SINGLE, size: 12, color: 'F37021' } } }));
+      var header = new d.Header({ children: headerKids });
+      var footer = new d.Footer({ children: [ new d.Paragraph({ alignment: d.AlignmentType.CENTER, children: [ T('CONFIDENTIAL   |   Solar Operations Team', { size: 14, color: '999999' }) ] }) ] });
+
+      function sectionHead(txt){
+        return new d.Paragraph({ shading: { type: d.ShadingType.CLEAR, color: 'auto', fill: '0F1521' },
+          spacing: { before: 240, after: 100 }, children: [ T(txt, { bold: true, color: 'FFFFFF', size: 19 }) ] });
+      }
+      function kvRow(k, vParas){
+        return new d.TableRow({ children: [
+          new d.TableCell({ width: { size: 34, type: PCT }, shading: { fill: 'F8F5EF' }, margins: { top: 60, bottom: 60, left: 120, right: 120 }, children: [ P([ T(k, { bold: true, size: 16, color: '555555' }) ]) ] }),
+          new d.TableCell({ width: { size: 66, type: PCT }, margins: { top: 60, bottom: 60, left: 120, right: 120 }, children: vParas }) ] });
+      }
+      function vp(text){ return [ P([ T(text || '—', { size: 20 }) ]) ]; }
+      function addrParas(){
+        var a = V('si-address'); if(!a) return vp('—');
+        return a.split('\n').map(function(l){ return P([ T(l, { size: 20 }) ]); });
+      }
+
+      var ptype = V('si-ptype'), pcat = V('si-pcat');
+      var propStr = ptype ? (ptype + (pcat ? ' (' + pcat + ')' : '')) : '—';
+      var gps = V('si-gps'), gpsUrl = siGpsUrl(gps);
+
+      var body = [
+        new d.Paragraph({ spacing: { after: 20 }, children: [ T('TECHNICAL PROPOSAL ASSESSMENT', { bold: true, size: 40 }) ] }),
+        new d.Paragraph({ spacing: { after: 140 }, children: [ T('Solar Proposal Intake & Site Specifications', { size: 20, color: 'F37021' }) ] }),
+        new d.Paragraph({ spacing: { after: 120 }, shading: { type: d.ShadingType.CLEAR, color: 'auto', fill: 'FAF6F0' },
+          children: [ T('Request Date: ', { bold: true, size: 18 }), T(siFmtDate(V('si-reqdate')) + '     ', { size: 18 }),
+                      T('Request ID: ', { bold: true, size: 18 }), T((V('si-reqid')||'—') + '     ', { size: 18 }),
+                      T('Status: ', { bold: true, size: 18 }), T(V('si-status')||'—', { size: 18 }) ] }),
+        sectionHead('01   CLIENT & PROPERTY OVERVIEW'),
+        new d.Table({ width: { size: 100, type: PCT },
+          borders: { top: LN, bottom: LN, left: LN, right: LN, insideHorizontal: LN, insideVertical: LN },
+          rows: [
+            kvRow('Client Name', vp(V('si-client'))),
+            kvRow('Property Type', vp(propStr)),
+            kvRow('Installation Address', addrParas()),
+            kvRow('Contact Number', vp(V('si-contact') || 'N/A')),
+            kvRow('TNB Account No.', vp(V('si-tnb'))),
+            kvRow('Supply Phase', vp(V('si-phase'))),
+            kvRow('Roof Structure Type', vp(V('si-roof'))),
+            kvRow('Storeys', vp(V('si-storeys')))
+          ] }),
+        sectionHead('02   SITE LOCATION & AERIAL ANALYSIS'),
+        new d.Paragraph({ spacing: { after: 80 }, children: gps ? [
+            T('GPS Coordinates: ', { bold: true, size: 20 }), T(gps + '   ', { size: 20 }),
+            new d.ExternalHyperlink({ link: gpsUrl, children: [ new d.TextRun({ text: '(View on Google Maps)', font: F, size: 20, color: '0563C1', underline: { type: d.UnderlineType.SINGLE } }) ] })
+          ] : [ T('GPS Coordinates: —', { bold: true, size: 20 }) ] })
+      ];
+      if(aerial){
+        var cw = 470, ch = Math.round(470 * aerial.h / aerial.w);
+        body.push(new d.Paragraph({ spacing: { before: 60, after: 40 }, children: [ new d.ImageRun({ data: aerial.bytes, transformation: { width: cw, height: ch } }) ] }));
+        body.push(new d.Paragraph({ alignment: d.AlignmentType.CENTER, spacing: { after: 80 }, children: [ T('Figure 2.1 — ' + (V('si-figcap')||''), { italics: true, size: 16, color: '777777' }) ] }));
+      } else {
+        body.push(new d.Paragraph({ spacing: { after: 80 }, children: [ T('[ Aerial image not attached ]', { italics: true, size: 18, color: 'AAAAAA' }) ] }));
+      }
+      body.push(sectionHead('03   NOTES'));
+      var notes = V('si-notes');
+      (notes ? notes.split('\n') : ['—']).forEach(function(l){ body.push(new d.Paragraph({ spacing: { after: 40 }, children: [ T(l, { size: 20 }) ] })); });
+
+      // Append the TNB bill (each page on its own sheet) if attached
+      return (siBill ? siBillToImages(2) : Promise.resolve([])).then(function(billImgs){
+        return Promise.all(billImgs.map(function(im){ return qgDataUrlToPng(im.dataURL); })).then(function(pngs){
+          pngs.forEach(function(png, idx){
+            var maxW = 470, maxH = 690, ar = png.w / png.h, dW, dH;
+            if(ar > maxW/maxH){ dW = maxW; dH = Math.round(maxW/ar); } else { dH = maxH; dW = Math.round(maxH*ar); }
+            if(idx === 0){
+              body.push(new d.Paragraph({ pageBreakBefore: true, shading: { type: d.ShadingType.CLEAR, color: 'auto', fill: '0F1521' }, spacing: { after: 100 }, children: [ T('TNB ELECTRICITY BILL', { bold: true, color: 'FFFFFF', size: 19 }) ] }));
+              body.push(new d.Paragraph({ spacing: { after: 40 }, children: [ new d.ImageRun({ data: png.bytes, transformation: { width: dW, height: dH } }) ] }));
+            } else {
+              body.push(new d.Paragraph({ pageBreakBefore: true, spacing: { after: 40 }, children: [ new d.ImageRun({ data: png.bytes, transformation: { width: dW, height: dH } }) ] }));
+            }
+          });
+          var docx = new d.Document({ sections: [ { headers: { default: header }, footers: { default: footer },
+            properties: { page: { margin: { top: 900, bottom: 720, left: 900, right: 900 } } }, children: body } ] });
+          return d.Packer.toBlob(docx);
+        });
+      });
+    }).then(function(blob){
+      var a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = siFileBase() + '_Site_Info.docx';
+      a.click(); URL.revokeObjectURL(a.href);
+      btn.disabled = false; btn.textContent = orig;
+      siLogRequest();
+    }).catch(function(e){
+      alert('Word export failed: ' + (e && e.message ? e.message : e));
+      btn.disabled = false; btn.textContent = orig;
+    });
+  };
+
+  // ── Request history modal ──
+  window.siOpenHistory = function(){
+    var m = document.getElementById('si-history-modal'); if(!m) return;
+    siRenderHistory(); m.style.display = 'flex';
+  };
+  function siRenderHistory(){
+    var host = document.getElementById('si-history-list'); if(!host) return;
+    var log = siLoadLog().slice().reverse();
+    if(!log.length){ host.innerHTML = '<div style="text-align:center;color:var(--ink-faint);font-size:12px;padding:24px 0;">No requests logged yet. Export a Site Info doc to log one.</div>'; return; }
+    host.innerHTML = log.map(function(r){
+      return '<div style="display:flex;justify-content:space-between;gap:12px;padding:9px 2px;border-bottom:1px solid var(--divider);">'
+        + '<div><div style="font-family:var(--f-num);font-weight:800;font-size:12px;color:var(--accent);">'+siEsc(r.id)+'</div>'
+        + '<div style="font-size:11.5px;color:var(--ink);">'+siEsc(r.client||'(no name)')+'</div>'
+        + '<div style="font-size:9.5px;color:var(--ink-mute);">'+siEsc(r.type||'')+'</div></div>'
+        + '<div style="text-align:right;"><div style="font-size:10px;color:var(--ink-mute);">'+siFmtDate(r.date)+'</div>'
+        + '<div style="font-size:9.5px;color:var(--ink-faint);margin-top:3px;">'+siEsc(r.status||'')+'</div></div></div>';
+    }).join('');
+  }
+  window.siExportLogCSV = function(){
+    var log = siLoadLog();
+    var rows = [['Request ID','Client','Type','Request Date','Status','Logged At']].concat(log.map(function(r){
+      return [r.id, r.client, r.type, r.date, r.status, r.logged];
+    }));
+    var csv = rows.map(function(row){ return row.map(function(c){ return '"'+String(c==null?'':c).replace(/"/g,'""')+'"'; }).join(','); }).join('\n');
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+    a.download = 'solar_siteinfo_requests_' + siToday() + '.csv';
+    a.click(); URL.revokeObjectURL(a.href);
+  };
+})();
+
+/* ── section break ── */
+
+window.crmExternalOpen = function(edit){
+  var KEY = 'lumi_crm_ext_url';
+  var DEFAULT = 'https://your-crm.example.com/';
+  var url = '';
+  try { url = localStorage.getItem(KEY) || ''; } catch(e){}
+  if(!url) url = DEFAULT;                          // ships with the team CRM link
+  if(edit){
+    var msg = 'Update the team CRM link:';
+    var input = window.prompt(msg, url);
+    if(input === null) return;                     // cancelled
+    input = input.trim();
+    if(input && !/^https?:\/\//i.test(input)) input = 'https://' + input;
+    if(!/^https?:\/\/.{3,}/i.test(input)){ if(input) alert("That doesn't look like a valid link."); return; }
+    url = input;
+    try { localStorage.setItem(KEY, url); } catch(e){}
+    if(edit && !window.confirm('Saved. Open the CRM now?')) return;
+  }
+  if(url) window.open(url, '_blank', 'noopener');
+};
 
 /* ── section break ── */
 
@@ -157,7 +691,7 @@ function crmqLogFromQG(){
     pay:(window.QG_PAYMODE==='loan')?'Loan':'Cash', status:'sent',
     depPct:null, depDate:null, receipt:'', ref:ref };
   list.push(q); crmqSaveList(list); crmqRender();
-  alert('Logged to CRM ledger:\n'+ref+'\n\nClient: '+q.client);
+  alert('Logged to Quotation Ledger:\n'+ref+'\n\nClient: '+q.client);
 }
 
 document.addEventListener('DOMContentLoaded', function(){
@@ -169,268 +703,6 @@ document.addEventListener('DOMContentLoaded', function(){
   });
   crmqRender();
 });
-
-/* ── section break ── */
-
-// ─── CRM Phase 1 — local-first, Supabase-ready schema ───────────────────────
-var CRM_KEY='lumi_crm_v1';
-var CRM_STAGES=[
-  {k:'new',       l:'New Lead',          c:'#8C95A2'},
-  {k:'details',   l:'Details Pending',   c:'#E0A426'},
-  {k:'technical', l:'With Technical',    c:'#7C5CBF'},
-  {k:'preparing', l:'Preparing Proposal',c:'#2E6DAD'},
-  {k:'sent',      l:'Proposal Sent',     c:'#F37021'},
-  {k:'followup',  l:'Follow-Up',         c:'#D14D8B'},
-  {k:'won',       l:'Won',               c:'#16A34A'},
-  {k:'lost',      l:'Lost / NFA',        c:'#5C6470'}
-];
-var CRM_REPS=['Faris Idris','Danial Hakim','Michelle Tan','Nadia Salleh','Kelvin Ong','Aisyah binti Omar'];
-var CRM_TEMPLATES=[
- {k:'follow1', l:'1st follow-up (proposal sent)', t:'Hi {first}, Faris here from Solar. Just following up on the solar proposal we shared for your home — have you had a chance to look through it? Happy to walk you through the savings numbers whenever convenient. 😊'},
- {k:'docs',    l:'Chase missing documents',        t:'Hi {first}, thank you for your interest in going solar with Solar! To prepare an accurate proposal we just need: {missing}. You can send them right here on WhatsApp. Thank you!'},
- {k:'survey',  l:'Site survey scheduling',         t:'Hi {first}, good news — your solar proposal is moving ahead! Our technical team would like to arrange a quick site survey. May I know which day this week works best for you?'},
- {k:'atap',    l:'ATAP application status',        t:'Hi {first}, an update on your solar installation: your Solar ATAP application is progressing well. We will keep you posted at every step — SEDA approval, TNB approval and meter change. Thank you for your patience!'}
-];
-
-function crmLoad(){ try{ return JSON.parse(localStorage.getItem(CRM_KEY)||'[]'); }catch(e){ return []; } }
-function crmSave(list){ localStorage.setItem(CRM_KEY, JSON.stringify(list)); }
-function crmNextId(list){
-  var yr=new Date().getFullYear(); var n=0;
-  list.forEach(function(l){ var m=/^L-(\d{4})-(\d+)$/.exec(l.id); if(m && +m[1]===yr) n=Math.max(n,+m[2]); });
-  return 'L-'+yr+'-'+String(n+1).padStart(3,'0');
-}
-function crmStage(k){ return CRM_STAGES.find(function(s){return s.k===k;})||CRM_STAGES[0]; }
-function crmToday(){ return new Date().toISOString().slice(0,10); }
-function crmIsDue(l){ return l.nextFollowUp && l.stage!=='won' && l.stage!=='lost' && l.nextFollowUp<=crmToday(); }
-
-function crmInitSelects(){
-  var st=document.getElementById('crm-f-stage'), rp=document.getElementById('crm-f-rep');
-  var ms=document.getElementById('crm-m-stage'), mr=document.getElementById('crm-m-rep');
-  var wt=document.getElementById('crm-wa-template');
-  CRM_STAGES.forEach(function(s){ st.add(new Option(s.l,s.k)); ms.add(new Option(s.l,s.k)); });
-  CRM_REPS.forEach(function(r){ rp.add(new Option(r,r)); mr.add(new Option(r,r)); });
-  CRM_TEMPLATES.forEach(function(t){ wt.add(new Option(t.l,t.k)); });
-}
-
-function crmRender(){
-  var list=crmLoad();
-  var q=(document.getElementById('crm-search').value||'').toLowerCase();
-  var fs=document.getElementById('crm-f-stage').value, fr=document.getElementById('crm-f-rep').value;
-  var ft=document.getElementById('crm-f-type').value, fd=document.getElementById('crm-f-due').checked;
-  // stats
-  var stats=document.getElementById('crm-stats'); var due=list.filter(crmIsDue).length;
-  var chips=CRM_STAGES.map(function(s){
-    var n=list.filter(function(l){return l.stage===s.k;}).length;
-    if(!n) return '';
-    return '<span style="font-size:10.5px;font-weight:700;padding:4px 9px;background:'+s.c+'18;color:'+s.c+';border:1px solid '+s.c+'44;border-radius:20px;">'+s.l+' · '+n+'</span>';
-  }).join('');
-  chips=(due? '<span style="font-size:10.5px;font-weight:800;padding:4px 9px;background:#E0525218;color:#E05252;border:1px solid #E0525266;border-radius:20px;">⏰ Due today · '+due+'</span>':'')+chips;
-  stats.innerHTML=chips || '<span style="font-size:11px;color:var(--ink-faint);">No leads yet</span>';
-
-  var rows=list.filter(function(l){
-    if(fs && l.stage!==fs) return false;
-    if(fr && l.rep!==fr) return false;
-    if(ft && l.type!==ft) return false;
-    if(fd && !crmIsDue(l)) return false;
-    if(q && (l.client+' '+l.phone+' '+l.address).toLowerCase().indexOf(q)<0) return false;
-    return true;
-  }).sort(function(a,b){ return (b.updatedAt||'').localeCompare(a.updatedAt||''); });
-
-  var tb=document.getElementById('crm-tbody');
-  document.getElementById('crm-empty').style.display = list.length? 'none':'block';
-  tb.innerHTML=rows.map(function(l){
-    var s=crmStage(l.stage); var due=crmIsDue(l);
-    var docs=['bill','coords','phase','photos'].filter(function(k){return l.docs&&l.docs[k];}).length;
-    var lastNote=(l.notes&&l.notes.length)? l.notes[l.notes.length-1].t : '';
-    return '<tr'+(due?' style="background:#FDF0EF;"':'')+'>'
-      +'<td style="font-family:var(--f-num);font-size:10.5px;white-space:nowrap;">'+l.id+'</td>'
-      +'<td style="text-align:left;"><strong>'+crmEsc(l.client)+'</strong><br><span style="font-size:10px;color:var(--ink-mute);">'+crmEsc(l.phone||'')+'</span></td>'
-      +'<td style="text-align:center;font-size:10px;">'+(l.type==='commercial'?'🏢':'🏠')+'</td>'
-      +'<td style="text-align:center;font-size:10.5px;white-space:nowrap;">'+crmEsc((l.rep||'').split(' ')[0])+'</td>'
-      +'<td style="text-align:center;"><span style="font-size:9.5px;font-weight:700;padding:3px 8px;background:'+s.c+'18;color:'+s.c+';border-radius:12px;white-space:nowrap;">'+s.l+'</span></td>'
-      +'<td style="text-align:center;font-size:10.5px;">'+docs+'/4</td>'
-      +'<td style="text-align:center;font-family:var(--f-num);font-size:11px;">'+(l.kwp||'—')+'</td>'
-      +'<td style="text-align:center;font-size:10.5px;'+(due?'color:#E05252;font-weight:800;':'')+'">'+(l.nextFollowUp||'—')+'</td>'
-      +'<td style="text-align:left;font-size:10.5px;color:var(--ink-mute);max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">'+crmEsc(lastNote)+'</td>'
-      +'<td style="text-align:center;white-space:nowrap;">'
-        +'<button title="WhatsApp" onclick="crmWaOpen(\''+l.id+'\')" style="border:none;background:#25D36618;color:#1DA851;font-weight:800;font-size:10px;padding:4px 8px;border-radius:4px;cursor:pointer;">WA</button> '
-        +'<button title="Edit" onclick="crmOpenModal(\''+l.id+'\')" style="border:none;background:#F3702118;color:var(--accent);font-weight:800;font-size:10px;padding:4px 8px;border-radius:4px;cursor:pointer;">Edit</button> '
-        +'<button title="Advance stage" onclick="crmAdvance(\''+l.id+'\')" style="border:none;background:#ECEEF1;color:var(--ink);font-weight:800;font-size:10px;padding:4px 8px;border-radius:4px;cursor:pointer;">→</button>'
-      +'</td></tr>';
-  }).join('');
-}
-function crmEsc(s){ return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;'); }
-
-function crmOpenModal(id){
-  var m=document.getElementById('crm-modal'); m.style.display='flex';
-  var l = id? crmLoad().find(function(x){return x.id===id;}) : null;
-  document.getElementById('crm-m-title').textContent = l? 'Edit — '+l.id : 'New Lead';
-  document.getElementById('crm-m-id').value = l? l.id : '';
-  function v(i,val){ document.getElementById(i).value = val==null?'':val; }
-  v('crm-m-client', l&&l.client); v('crm-m-phone', l&&l.phone); v('crm-m-email', l&&l.email);
-  v('crm-m-address', l&&l.address); v('crm-m-kwp', l&&l.kwp);
-  document.getElementById('crm-m-type').value = l? l.type:'residential';
-  document.getElementById('crm-m-rep').value = l? l.rep : CRM_REPS[0];
-  document.getElementById('crm-m-stage').value = l? l.stage:'new';
-  v('crm-m-received', l? l.received : crmToday()); v('crm-m-next', l&&l.nextFollowUp); v('crm-m-quote', l&&l.quoteSent);
-  ['bill','coords','phase','photos'].forEach(function(k){ document.getElementById('crm-m-doc-'+k).checked = !!(l&&l.docs&&l.docs[k]); });
-  document.getElementById('crm-m-note').value='';
-  document.getElementById('crm-m-notelog').innerHTML = (l&&l.notes||[]).slice().reverse().map(function(n){
-    return '<div style="padding:3px 0;border-bottom:1px dashed var(--divider);"><span style="color:var(--accent);font-weight:700;">'+n.d+'</span> — '+crmEsc(n.t)+'</div>';
-  }).join('');
-}
-function crmCloseModal(){ document.getElementById('crm-modal').style.display='none'; }
-function crmSaveModal(){
-  var list=crmLoad(); var id=document.getElementById('crm-m-id').value;
-  var l = id? list.find(function(x){return x.id===id;}) : null;
-  if(!l){ l={ id:crmNextId(list), notes:[], createdAt:new Date().toISOString() }; list.push(l); }
-  function g(i){ return document.getElementById(i).value.trim(); }
-  l.client=g('crm-m-client'); l.phone=g('crm-m-phone'); l.email=g('crm-m-email'); l.address=g('crm-m-address');
-  l.type=g('crm-m-type'); l.rep=g('crm-m-rep'); l.stage=g('crm-m-stage');
-  l.received=g('crm-m-received'); l.nextFollowUp=g('crm-m-next')||null; l.quoteSent=g('crm-m-quote')||null;
-  l.kwp=parseFloat(g('crm-m-kwp'))||null;
-  l.docs={ bill:document.getElementById('crm-m-doc-bill').checked, coords:document.getElementById('crm-m-doc-coords').checked,
-           phase:document.getElementById('crm-m-doc-phase').checked, photos:document.getElementById('crm-m-doc-photos').checked };
-  var note=g('crm-m-note'); if(note){ l.notes=l.notes||[]; l.notes.push({d:crmToday(), t:note}); }
-  l.updatedAt=new Date().toISOString();
-  if(!l.client){ alert('Client name is required.'); return; }
-  crmSave(list); crmCloseModal(); crmRender();
-}
-function crmAdvance(id){
-  var list=crmLoad(); var l=list.find(function(x){return x.id===id;}); if(!l) return;
-  var i=CRM_STAGES.findIndex(function(s){return s.k===l.stage;});
-  if(i<CRM_STAGES.length-2){ l.stage=CRM_STAGES[i+1].k; l.updatedAt=new Date().toISOString();
-    l.notes=l.notes||[]; l.notes.push({d:crmToday(), t:'Stage → '+crmStage(l.stage).l}); crmSave(list); crmRender(); }
-}
-
-// ── WhatsApp composer ──
-var _crmWaLead=null;
-function crmWaPhone(p){
-  var d=String(p||'').replace(/\D/g,'');
-  if(d.startsWith('60')) return d;
-  if(d.startsWith('0')) return '6'+d;
-  return d? '60'+d : '';
-}
-function crmWaOpen(id){
-  _crmWaLead=crmLoad().find(function(x){return x.id===id;}); if(!_crmWaLead) return;
-  document.getElementById('crm-wa-name').textContent=_crmWaLead.client;
-  document.getElementById('crm-wa-phone').textContent='→ wa.me/'+(crmWaPhone(_crmWaLead.phone)||'(no phone saved)');
-  document.getElementById('crm-wa-modal').style.display='flex';
-  crmWaFill();
-}
-function crmWaFill(){
-  var l=_crmWaLead; if(!l) return;
-  var tpl=CRM_TEMPLATES.find(function(t){return t.k===document.getElementById('crm-wa-template').value;})||CRM_TEMPLATES[0];
-  var missing=[['bill','TNB bill'],['coords','GPS coordinates (share location)'],['phase','supply phase (single/three phase)']]
-    .filter(function(p){return !(l.docs&&l.docs[p[0]]);}).map(function(p){return p[1];}).join(', ')||'nothing — all received';
-  var first=(l.client||'').split(' ')[0]; first=first.charAt(0)+first.slice(1).toLowerCase();
-  var rep=(l.rep||'').split(' ')[0];
-  var txt=tpl.t.replace(/\{first\}/g,first).replace(/\{missing\}/g,missing).replace(/\{kwp\}/g,l.kwp||'')
-              .replace(/Faris here/g, rep+' here');
-  document.getElementById('crm-wa-text').value=txt;
-}
-function crmWaCopy(btn){
-  navigator.clipboard.writeText(document.getElementById('crm-wa-text').value).then(function(){
-    var o=btn.textContent; btn.textContent='Copied!'; setTimeout(function(){btn.textContent=o;},1500);
-  });
-}
-function crmWaSend(){
-  var l=_crmWaLead; if(!l) return;
-  var ph=crmWaPhone(l.phone);
-  var txt=encodeURIComponent(document.getElementById('crm-wa-text').value);
-  window.open('https://wa.me/'+ph+'?text='+txt,'_blank');
-  // log the touch
-  var list=crmLoad(); var x=list.find(function(y){return y.id===l.id;});
-  if(x){ x.notes=x.notes||[]; x.notes.push({d:crmToday(), t:'WhatsApp sent ('+document.getElementById('crm-wa-template').selectedOptions[0].text+')'});
-    x.updatedAt=new Date().toISOString(); crmSave(list); crmRender(); }
-}
-
-// ── Backup / restore ──
-function crmExport(){
-  var blob=new Blob([JSON.stringify(crmLoad(),null,2)],{type:'application/json'});
-  var a=document.createElement('a'); a.href=URL.createObjectURL(blob);
-  a.download='lumi_crm_backup_'+crmToday()+'.json'; a.click(); URL.revokeObjectURL(a.href);
-}
-function crmImport(ev){
-  var f=ev.target.files[0]; if(!f) return;
-  var r=new FileReader();
-  r.onload=function(e){ try{ var arr=JSON.parse(e.target.result); if(!Array.isArray(arr)) throw new Error('not a list');
-      crmSave(arr); crmRender(); alert('Restored '+arr.length+' leads.'); }catch(err){ alert('Could not parse backup: '+err.message); } };
-  r.readAsText(f); ev.target.value='';
-}
-
-document.addEventListener('DOMContentLoaded', function(){ crmInitSelects(); crmRender(); });
-
-/* ── section break ── */
-
-(function(){
-  const now = new Date();
-  const y = now.getFullYear(), m = String(now.getMonth()+1).padStart(2,'0'), d = String(now.getDate()).padStart(2,'0');
-  const dtEl = document.getElementById('ss-survey-date');
-  if(dtEl) dtEl.textContent = d+'/'+m+'/'+y;
-})();
-
-// ── Unified Formatting Helpers ─────────────────────────────────
-function fmt(n, dp = 2) {
-  if (n === null || isNaN(n)) return "—";
-  return n.toLocaleString("en-MY", { minimumFractionDigits: dp, maximumFractionDigits: dp });
-}
-
-function fmtInt(n) {
-  if (n === null || isNaN(n)) return "—";
-  return Math.round(n).toLocaleString("en-MY");
-}
-
-// fmtRM formats as integer string without prepending "RM " (used in capex calculations)
-function fmtRM(n) {
-  return fmtInt(n);
-}
-
-// fmtRMWithSymbol formats as integer string and prepends "RM " (used in proposal slides)
-function fmtRMWithSymbol(n) {
-  if (n === null || isNaN(n)) return "—";
-  return "RM " + fmtInt(n);
-}
-
-function pbFmt(n, dec = 0) {
-  return fmt(n, dec);
-}
-
-function pbFmtRM(n, dec = 0) {
-  if (n === null || isNaN(n)) return "—";
-  return "RM " + pbFmt(n, dec);
-}
-
-function ssPill(el, name){
-  document.querySelectorAll('#pane-survey .ss-pill input[name="'+name+'"]').forEach(r=>{
-    r.closest('.ss-pill').classList.remove('active');
-  });
-  el.classList.add('active');
-}
-
-function ssHandleFiles(files){
-  const grid = document.getElementById('ss-preview-grid');
-  const allowed = 10 - grid.children.length;
-  Array.from(files).slice(0, allowed).forEach(file=>{
-    const item = document.createElement('div');
-    item.className = 'ss-preview-item';
-    if(file.type.startsWith('image/')){
-      const img = document.createElement('img');
-      const reader = new FileReader();
-      reader.onload = e => img.src = e.target.result;
-      reader.readAsDataURL(file);
-      item.appendChild(img);
-    } else {
-      item.innerHTML = '<div style="height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:8px;text-align:center;gap:4px"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="1.5"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/></svg><span style="font-size:9px;color:var(--ink-mute);word-break:break-all;">'+file.name.substring(0,18)+'</span></div>';
-    }
-    const del = document.createElement('button');
-    del.className = 'ss-preview-del';
-    del.textContent = '×';
-    del.onclick = () => item.remove();
-    item.appendChild(del);
-    grid.appendChild(item);
-  });
-}
 
 /* ── section break ── */
 
@@ -457,7 +729,7 @@ function ssHandleFiles(files){
       function qgLetterhead(){
         return '<div class="qg-lh-logo"><img src="'+QG_LOGO+'" alt="Solar"></div>'+
           '<div class="qg-lh-addr">'+
-            '<div class="co">Solar Sdn Bhd (202401025874 (1548720-A))</div>'+
+            '<div class="co">Solar Sdn Bhd (123456789012 (1234567-A))</div>'+
             '<div class="sp">Unit 8-2, Menara Impian, Jalan Perdana 5, 47810 Petaling Jaya, Selangor, Malaysia</div>'+
             '<div class="h">Telephone</div><div>+60 3-0000 0000</div>'+
             '<div class="h">Fax</div><div>+60 3-0000 0001</div>'+
@@ -680,7 +952,7 @@ function ssHandleFiles(files){
         return new Promise(function(res,rej){
           if(window.docx) return res(window.docx);
           var s=document.createElement('script');
-          s.src='https://unpkg.com/docx@8.5.0/build/index.umd.js';
+          s.src='data:text/javascript,';
           s.onload=function(){ window.docx?res(window.docx):rej(new Error('docx library failed to initialise')); };
           s.onerror=function(){ rej(new Error('Could not load the Word library — check internet connection.')); };
           document.head.appendChild(s);
@@ -730,7 +1002,7 @@ function ssHandleFiles(files){
           // letterhead as Word page header (auto-repeats on every page)
           var lhW=150, lhH=Math.round(150*logo.h/logo.w);
           var lhAddr=[
-            [T('Solar Sdn Bhd (202401025874 (1548720-A))',{bold:true,size:17})],
+            [T('Solar Sdn Bhd (123456789012 (1234567-A))',{bold:true,size:17})],
             [T('Unit 8-2, Menara Impian, Jalan Perdana 5, 47810 Petaling Jaya, Selangor, Malaysia',{size:16})],
             [T('Telephone   ',{bold:true,size:16,color:'E8772A'}),T('+60 3-0000 0000',{size:16})],
             [T('Fax             ',{bold:true,size:16,color:'E8772A'}),T('+60 3-0000 0001',{size:16})],
@@ -769,10 +1041,10 @@ function ssHandleFiles(files){
             scopeParas('Electrical Works',['Balance of System (BOS) comprises - DC / AC Cabling, Junction Box c/w necessary protection, & cable termination works.']),
             scopeParas(null,null,scheme+' Project Testing & Commissioning'),
             scopeParas(null,null,'Engineering Design, Project Management, Operation Manual, Handover & relevant fees & charges related to '+scheme+'.'),
-            scopeParas('Defect Liabilities Period (DLP)',[qgVal('qg-dlp')]),
-            scopeParas('Maintenance',['Free '+qgVal('qg-maint')])
+            scopeParas('Solar Care · Defect Liabilities Period (DLP)',[qgVal('qg-dlp')]),
+            scopeParas('Solar Care · Maintenance (O&M)',['Free '+qgVal('qg-maint')])
           );
-          if(protOn) scopeItems.push(scopeParas('Solar Protection',['Free '+qgVal('qg-prot')]));
+          if(protOn) scopeItems.push(scopeParas('Solar Care · Solar Protection',['Free '+qgVal('qg-prot')]));
 
           var scopeRows=scopeItems.map(function(paras,idx){
             var cells=[
@@ -839,7 +1111,7 @@ function ssHandleFiles(files){
 
           function bankGrid(bankName){
             return [
-              new d.Paragraph({tabStops:[{type:d.TabStopType.LEFT,position:2400}],children:[T('Account Name'),T('\t: '),T('SOLAR SDN BHD (1548720-A)',{bold:true})],spacing:{after:20}}),
+              new d.Paragraph({tabStops:[{type:d.TabStopType.LEFT,position:2400}],children:[T('Account Name'),T('\t: '),T('SOLAR SDN BHD (1234567-A)',{bold:true})],spacing:{after:20}}),
               new d.Paragraph({tabStops:[{type:d.TabStopType.LEFT,position:2400}],children:[T('Bank'),T('\t: '),T(bankName,{bold:true})],spacing:{after:20}}),
               new d.Paragraph({tabStops:[{type:d.TabStopType.LEFT,position:2400}],children:[T('Account No.'),T('\t: '),T(bankName.indexOf('PARTNER')===0?'0000 0000 0000':'0000 0000 000',{bold:true})],spacing:{after:20}})
             ];
@@ -1765,18 +2037,6 @@ function computeIRR(cashflows, guess) {
   return null;
 }
 
-function exportPNG() {
-  const node = document.getElementById("report");
-  const customer = (document.getElementById("customerName").value || "Customer").replace(/[^a-zA-Z0-9]/g, "_");
-  html2canvas(node, { scale: 2, backgroundColor: "#ffffff", useCORS: true }).then(canvas => {
-    const link = document.createElement("a");
-    link.download = `${customer}_Solar_Projection_25yr.png`;
-    link.href = canvas.toDataURL("image/png");
-    link.click();
-  });
-}
-
-// ── Export infographic or payback chart as Portrait or Landscape PNG ──
 
 // ── Export Projected Savings as exact 16:9 (1920×1080) PNG ──
 async function exportReportPNG(btn) {
@@ -2225,8 +2485,7 @@ function applyDiscountToModel() {
   }
 }
 
-// ── Illustrative price reference (demo): highlight active tier + show RM/kWp ──
-// Demo values only — round, non-proprietary figures for illustration.
+// ── Internal price reference: highlight active tier + show RM/kWp ──
 const PRICE_TIERS = [
   { min: 25,  max: 72,   rate: 3000 },
   { min: 72,  max: 180,  rate: 2800 },
@@ -2473,7 +2732,7 @@ function loadSample() {
   document.getElementById("degradation").value = 0.55;
   document.getElementById("tariffIncrease").value = 5;
   document.getElementById("tariffStep").value = 3;
-  document.getElementById("afaRate").value = 0.0359;
+  document.getElementById("afaRate").value = 0.0380;
   document.getElementById("selfConsumption").value = 80;
   document.getElementById("panelWattage").value = 720;
   document.getElementById("omPerPanel").value = 50;
@@ -2805,7 +3064,7 @@ const RP4_EE_KWH = 1000;          // Energy Efficiency Incentive threshold
 const RP4_EE_RATE = -0.04;        // EE Incentive (RM/kWh)
 
 // ── AFA staleness guard: warn when the calendar has moved past the AFA's as-of month ──
-const AFA_AS_OF = '2026-07';      // year-month the afaRate value corresponds to (update alongside the rate)
+const AFA_AS_OF = '2026-08';      // year-month the afaRate value corresponds to (update alongside the rate)
 function checkAfaStale(){
   const el = document.getElementById('afa-stale-warn');
   if(!el) return;
@@ -2819,14 +3078,86 @@ function checkAfaStale(){
     el.style.display = '';
   } else { el.style.display = 'none'; }
 }
-document.addEventListener('DOMContentLoaded', checkAfaStale);
+
+// ── AFA history (RP4, gazetted by ST) — sen/kWh; − = rebate, + = surcharge ──
+// To update each month: add the new entry here, and update afaRate + AFA_AS_OF above.
+const AFA_HISTORY = [
+  {ym:'2025-07', v: 0.00}, {ym:'2025-08', v:-1.45}, {ym:'2025-09', v:-1.10},
+  {ym:'2025-10', v:-6.50}, {ym:'2025-11', v:-8.91}, {ym:'2025-12', v:-6.42},
+  {ym:'2026-01', v:-4.99}, {ym:'2026-02', v:-2.77}, {ym:'2026-03', v:-2.15},
+  {ym:'2026-04', v:-0.47}, {ym:'2026-05', v: 1.38}, {ym:'2026-06', v: 2.59},
+  {ym:'2026-07', v: 3.59}, {ym:'2026-08', v: 3.80}
+];
+function renderAfaHistory(){
+  const host = document.getElementById('afa-history'); if(!host) return;
+  const MON = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+  const byYm = {}; AFA_HISTORY.forEach(r => byYm[r.ym] = r.v);
+  const years = [...new Set(AFA_HISTORY.map(r => r.ym.slice(0,4)))].sort();
+  const cur = (typeof AFA_AS_OF !== 'undefined') ? AFA_AS_OF : '';
+  let html = '<div class="afa-hc afa-hh"></div>';
+  MON.forEach(m => html += '<div class="afa-hc afa-hh">' + m + '</div>');
+  years.forEach(y => {
+    html += '<div class="afa-hc afa-hy">' + y + '</div>';
+    for (let i = 1; i <= 12; i++){
+      const ym = y + '-' + String(i).padStart(2,'0');
+      const v = byYm[ym];
+      if (v === undefined){ html += '<div class="afa-hc afa-hc-empty">·</div>'; continue; }
+      const sign = v > 0 ? '+' : (v < 0 ? '−' : '');
+      const tone = v > 0 ? 'pos' : (v < 0 ? 'neg' : 'zero');
+      const isCur = ym === cur;
+      const label = sign + Math.abs(v).toFixed(2);
+      html += '<div class="afa-hc ' + tone + (isCur ? ' cur' : '') + '" style="cursor:pointer;"'
+            + ' title="' + ym + ' · ' + sign + Math.abs(v).toFixed(2) + ' sen/kWh — click to load into the AFA field"'
+            + ' onclick="afaApplyHistory(' + v + ')">' + label + '</div>';
+    }
+  });
+  host.innerHTML = html;
+  // Collapsed one-line summary (current month) + apply saved collapse state
+  const curSpan = document.getElementById('afa-hist-current');
+  if (curSpan){
+    const c = AFA_HISTORY.find(r => r.ym === cur) || AFA_HISTORY[AFA_HISTORY.length-1];
+    if (c){
+      const s = c.v > 0 ? '+' : (c.v < 0 ? '−' : '');
+      const d = new Date(+c.ym.slice(0,4), +c.ym.slice(5,7)-1, 1).toLocaleDateString('en-MY',{month:'short',year:'numeric'});
+      curSpan.textContent = '·  ' + d + '  ' + s + Math.abs(c.v).toFixed(2) + ' sen';
+    }
+  }
+  afaToggleHistory('__apply');
+}
+// Clicking a month loads its value into the AFA input (RM/kWh) and recalculates
+function afaApplyHistory(senPerKwh){
+  const inp = document.getElementById('afaRate'); if(!inp) return;
+  inp.value = (senPerKwh / 100).toFixed(4);
+  if (typeof calculate === 'function') calculate();
+}
+// Minimise / expand the AFA history calendar (default: open; remembers choice)
+function afaToggleHistory(mode){
+  const host = document.getElementById('afa-history');
+  const btn  = document.getElementById('afa-hist-toggle');
+  const legend = document.getElementById('afa-hist-legend');
+  const curSpan = document.getElementById('afa-hist-current');
+  if (!host || !btn) return;
+  let collapsed;
+  if (mode === '__apply'){
+    collapsed = localStorage.getItem('lumi_afa_hist_collapsed') === '1';   // default open
+  } else {
+    collapsed = host.style.display !== 'none';                              // toggle from current
+    try { localStorage.setItem('lumi_afa_hist_collapsed', collapsed ? '1' : '0'); } catch(e){}
+  }
+  host.style.display    = collapsed ? 'none' : '';
+  btn.classList.toggle('collapsed', collapsed);
+  btn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+  if (legend)  legend.style.display  = collapsed ? 'none' : '';
+  if (curSpan) curSpan.style.display = collapsed ? '' : 'none';
+}
+document.addEventListener('DOMContentLoaded', function(){ checkAfaStale(); renderAfaHistory(); });
 
 function calcEffectiveRate(tariffKey, monthlyKwh) {
   const X = parseFloat(monthlyKwh);
   if (!X || X <= 0) return null;
 
   const afaInput = document.getElementById('afaRate');
-  const AFA   = afaInput ? (parseFloat(afaInput.value) || 0.0359) : 0.0359; // AFA — manual input (Jul 2026: +3.59 sen/kWh)
+  const AFA   = afaInput ? (parseFloat(afaInput.value) || 0.0380) : 0.0380; // AFA — manual input (Aug 2026: +3.80 sen/kWh)
   const ST    = RP4_ST;
   const KWTBB = RP4_KWTBB;
   const t     = TNB_TARIFFS[tariffKey];   // single source of truth for per-kWh rates
@@ -3097,7 +3428,7 @@ function getAvgBill() {
 function appendEffRateBreakdown(tariffKey, kwhEst, card) {
   const X = kwhEst;
   const afaInput2 = document.getElementById('afaRate');
-  const AFA   = afaInput2 ? (parseFloat(afaInput2.value) || 0.0359) : 0.0359;
+  const AFA   = afaInput2 ? (parseFloat(afaInput2.value) || 0.0380) : 0.0380;
   const ST    = RP4_ST;
   const KWTBB = RP4_KWTBB;
   const t     = TNB_TARIFFS[tariffKey];
@@ -3231,27 +3562,48 @@ function appendEffRateBreakdown(tariffKey, kwhEst, card) {
   if (!rows.length) return;
 
   const kwhDisp = Math.round(kwhEst);
+  const collapsed = localStorage.getItem('lumi_billbreakdown_collapsed') !== '0'; // default CLOSED
   const tableHtml = `
     <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--divider);">
-      <div style="font-family:var(--f-body);font-size:9px;font-weight:700;letter-spacing:0.12em;text-transform:uppercase;color:var(--accent);margin-bottom:8px;">
-        Bill Breakdown at ~${kwhDisp} kWh/mo
+      <button type="button" id="billBreakdownToggle" onclick="toggleBillBreakdown()" aria-expanded="${collapsed ? 'false' : 'true'}"
+        style="display:inline-flex;align-items:center;gap:8px;background:var(--accent-tint,#FEF3EB);border:1px solid var(--accent-tint2,#F8CFA8);border-radius:5px;padding:6px 12px;margin:0 0 8px;cursor:pointer;font-family:var(--f-body);transition:background .12s;"
+        onmouseover="this.style.background='#FCE7D4';" onmouseout="this.style.background='var(--accent-tint,#FEF3EB)';">
+        <span id="billBreakdownChev" style="font-size:13px;color:var(--accent);font-weight:800;display:inline-block;line-height:1;transition:transform .15s;${collapsed ? '' : 'transform:rotate(90deg);'}">&#9656;</span>
+        <span style="font-size:9.5px;font-weight:700;letter-spacing:0.1em;text-transform:uppercase;color:var(--accent-deep,#C2410C);">Bill Breakdown at ~${kwhDisp} kWh/mo</span>
+        <span id="billBreakdownHint" style="font-size:9.5px;color:var(--ink-mute);font-weight:600;">${collapsed ? '· click to view' : ''}</span>
+      </button>
+      <div id="billBreakdownBody" style="${collapsed ? 'display:none;' : ''}">
+        <table style="width:100%;border-collapse:collapse;font-size:11px;font-family:var(--f-body);">
+          ${rows.map(([label, value]) => `
+            <tr>
+              <td style="padding:3px 0;color:var(--ink-mute);width:70%;">${label}</td>
+              <td style="padding:3px 0;text-align:right;font-family:var(--f-num);color:var(--ink);white-space:nowrap;">${value}</td>
+            </tr>`).join('')}
+        </table>
       </div>
-      <table style="width:100%;border-collapse:collapse;font-size:11px;font-family:var(--f-body);">
-        ${rows.map(([label, value]) => `
-          <tr>
-            <td style="padding:3px 0;color:var(--ink-mute);width:70%;">${label}</td>
-            <td style="padding:3px 0;text-align:right;font-family:var(--f-num);color:var(--ink);white-space:nowrap;">${value}</td>
-          </tr>`).join('')}
-      </table>
     </div>`;
 
   card.innerHTML += tableHtml;
 }
+// Minimise / expand the bill breakdown (default closed; choice remembered)
+function toggleBillBreakdown(){
+  const body = document.getElementById('billBreakdownBody');
+  const chev = document.getElementById('billBreakdownChev');
+  const btn  = document.getElementById('billBreakdownToggle');
+  const hint = document.getElementById('billBreakdownHint');
+  if(!body) return;
+  const nowCollapsed = body.style.display !== 'none';
+  body.style.display = nowCollapsed ? 'none' : '';
+  if(chev) chev.style.transform = nowCollapsed ? '' : 'rotate(90deg)';
+  if(hint) hint.textContent = nowCollapsed ? '· click to view' : '';
+  if(btn)  btn.setAttribute('aria-expanded', nowCollapsed ? 'false' : 'true');
+  try { localStorage.setItem('lumi_billbreakdown_collapsed', nowCollapsed ? '1' : '0'); } catch(e){}
+}
 
 // ═══════════════════════════════════════════════════════════════
 // CAPEX / OUTRIGHT PURCHASE CALCULATOR
-// Logic based on standard capital-allowance schedule (illustrative).
-// Example basis: CA schedule (20%→14%→10%), ITA 100%, 24% corporate tax.
+// Logic based on standard capital-allowance schedule (illustrative)
+// Example basis: CA schedule (20%→14%→10%), ITA 100%, 24% corporate tax
 // ═══════════════════════════════════════════════════════════════
 
 function getSystemCost() {
@@ -4098,6 +4450,7 @@ function switchTab(name) {
   }
   if (name === 'quotation' && typeof qgRender === 'function') {
     qgRender();
+    if (typeof crmqRender === 'function') crmqRender();
   }
   // Proposal always refreshes (user may have updated FPT inputs)
   if (name === 'proposal') {
@@ -4422,14 +4775,26 @@ function pbUpdateEquipment() {
 
     // Base hybrid system (drives the Signature package + battery add-on)
     const baseKwp   = parseFloat(v('pb-eq-prem-kwp')?.value)     || 0;
-    autoPrice('pb-eq-prem-price-in', baseKwp || fptKwpAuto, PB_RATE_HYBRID);
+    // Pkg Price auto-follows the FPT System Cost so the proposal price always matches the
+    // projection the customer's payback is built on. Falls back to kWp × RM3,650 only if the
+    // FPT hasn't produced a cost yet. Typing a value overrides; clear the field to return to auto.
+    (() => {
+      const inp = v('pb-eq-prem-price-in');
+      if (!inp) return;
+      if (inp.dataset.manual === '1' && inp.value.trim() === '') inp.dataset.manual = '';
+      if (inp.dataset.manual !== '1') {
+        const fptCost = window._lastSummary?.sysCost || 0;
+        const auto = fptCost > 0 ? Math.round(fptCost) : Math.round((baseKwp || fptKwpAuto) * PB_RATE_HYBRID);
+        if (auto > 0) inp.value = auto;
+      }
+    })();
     const basePan   = parseInt(v('pb-eq-prem-panels-in')?.value) || 0;
     const baseInvQ  = parseInt(v('pb-eq-prem-invqty-in')?.value) || 1;
     // kWac follows the selected inverter: per-unit AC capacity (from the dropdown) x inverter qty.
     const _invSelEl = document.getElementById('pb-inverterBrand');
     const _invTxt   = (_invSelEl && _invSelEl.selectedIndex >= 0) ? (_invSelEl.options[_invSelEl.selectedIndex].text || '') : '';
     const _mLbl     = _invTxt.match(/\(([\d.]+)\s*kWac\)/i);            // e.g. "(20.0 kWac)"
-    const _mVal     = (v('pb-inverterBrand')?.value || '').match(/([\d.]+)\s*KTL/i); // e.g. "20 kW String Inverter"
+    const _mVal     = (v('pb-inverterBrand')?.value || '').match(/([\d.]+)\s*KTL/i); // e.g. "tier-1 inverter 20KTL-X1"
     const invKwacEach = _mLbl ? parseFloat(_mLbl[1]) : (_mVal ? parseFloat(_mVal[1]) : 0);
     const baseKwac  = invKwacEach > 0 ? invKwacEach * baseInvQ
                     : (_fptKwacEq > 0 ? _fptKwacEq : baseKwp * 0.97);
@@ -4438,10 +4803,13 @@ function pbUpdateEquipment() {
     const basePrice = parseFloat(v('pb-eq-prem-price-in')?.value)|| 0;
     const bessKwh   = parseFloat(v('pb-eq-bess-kwh-in')?.value)  || 16;
     // Progressive battery: 1st block included in the kWp rate; extra blocks priced per block.
-    // Bundled RM 9,500 / retrofit RM 11,000 (auto); manual override allowed (e.g. manager floor 8,500).
+    // Add-today RM 8,500 / retrofit RM 11,000 (auto); manual override allowed.
+    // Retrofit checked = an existing-system quote (11,000 is that customer's real price). On a
+    // NEW-system quote the 11,000 "add later" price stays VERBAL — the slide only shows 8,500.
+    const SOLAR_ONLY_DISCOUNT = 6000; // flat discount applied when battery is toggled OFF
     const bessExtra = Math.max(0, parseInt(v('pb-eq-bess-extra')?.value) || 0);
     const bessRetro = !!document.getElementById('pb-eq-bess-retrofit')?.checked;
-    const bessAuto  = bessRetro ? 11000 : 9500;
+    const bessAuto  = bessRetro ? 12000 : 9000;
     const bessPriceInp = v('pb-eq-bess-price-in');
     if (bessPriceInp) {
       if (bessPriceInp.dataset.manual === '1' && bessPriceInp.value.trim() === '') bessPriceInp.dataset.manual = '';
@@ -4456,7 +4824,7 @@ function pbUpdateEquipment() {
     // Signature = Hybrid + 1st battery block (included in the RM/kWp rate).
     // Additional blocks are progressive add-ons: slide total = base + extra blocks x price/block.
     const bessAddOnTotal = bessInclude ? bessExtra * bessPrice : 0;
-    const sigPrice = basePrice > 0 ? (bessInclude ? basePrice + bessAddOnTotal : Math.max(0, basePrice - bessPrice)) : 0;
+    const sigPrice = basePrice > 0 ? (bessInclude ? basePrice + bessAddOnTotal : Math.max(0, basePrice - SOLAR_ONLY_DISCOUNT)) : 0;
     const panelBrand = v('pb-panelBrand')?.value || 'N-type Bifacial Mono 720W';
     const invRaw     = v('pb-inverterBrand')?.value || 'Tier-1 String Inverter';
     const invBrand   = invRaw.split(' ').slice(0,2).join(' ');
@@ -4485,11 +4853,11 @@ function pbUpdateEquipment() {
     // ── Battery Add-On (per module) ──
     set('pb-eq-bess-kwh2',      bessKwh);
     set('pb-eq-bess-price',     fmtRM(bessPrice));
-    set('pb-eq-bess-ratenote',  bessRetro ? 'retrofit rate' : 'bundled with new system');
+    set('pb-eq-bess-ratenote',  bessRetro ? 'retrofit rate' : 'add-today rate');
     set('pb-bess-inc-kwh',      bessKwh);
     const bessSummary = document.getElementById('pb-eq-bess-summary');
     if (bessSummary) bessSummary.innerHTML = !bessInclude
-      ? 'Battery <strong>excluded</strong> — solar-only Signature &middot; Slide package total: <strong>' + fmtRM(sigPrice) + '</strong> = base ' + fmtRM(basePrice) + ' &minus; ' + fmtRM(bessPrice) + ' bundled block'
+      ? 'Battery <strong>excluded</strong> — solar-only Signature &middot; Slide package total: <strong>' + fmtRM(sigPrice) + '</strong> = base ' + fmtRM(basePrice) + ' &minus; ' + fmtRM(SOLAR_ONLY_DISCOUNT) + ' solar-only discount'
       : 'Total storage: <strong>' + (bessKwh * bessUnits) + ' kWh</strong> (' + bessUnits + ' block' + (bessUnits>1?'s':'') + ')'
       + (bessExtra > 0
           ? ' &middot; Slide package total: <strong>' + fmtRM(sigPrice) + '</strong> = base ' + fmtRM(basePrice) + ' + ' + bessExtra + ' &times; ' + fmtRM(bessPrice)
@@ -7019,8 +7387,8 @@ pbInitProposalTracker();
 (function() {
   // ── Pre-initialize PDF.js ──────────────────────────────────────────────────
   if (typeof pdfjsLib !== 'undefined') {
-    // Demo build: PDF parsing is disabled (no external worker). Left blank intentionally.
-    pdfjsLib.GlobalWorkerOptions.workerSrc = '';
+    pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+    console.log("[Lumi TNB Worker] PDF.js worker pre-initialized.");
   }
 })();
 
@@ -7916,7 +8284,7 @@ var PB_TPL_BUILTIN=[{
   name:'Residential Max — 18.72 kWp / 15 kWac',
   note:'Cap-off before a government (CAS) study is required. Offer as Option B for clients sizing 19 kWp+.',
   kwp:18.72, kwac:15, wattage:720, price:68328,
-  inverter:'15 kW String Inverter', invQty:1, bessKwh:16, bessUnits:1
+  inverter:'tier-1 inverter 15KTL-X1', invQty:1, bessKwh:16, bessUnits:1
 },{
   id:'builtin-singlephase', builtin:true, mode:'residential',
   name:'Single-Phase Max — 7.20 kWp / 5 kWac',
@@ -7982,7 +8350,7 @@ function pbTplSaveCurrent(){
   var list=pbTplLoad();
   list.push({ id:'tpl-'+Date.now(), mode:(typeof pbState!=='undefined'? pbState.type:'residential'), name:name,
     kwp:parseFloat(g('systemKwp',0))||0, kwac:parseFloat(g('systemKwac',0))||0, wattage:parseFloat(g('panelWattage',720))||720,
-    price:parseFloat(g('systemCost',0))||0, inverter:g("pb-inverterBrand","Tier-1 String Inverter"), invQty:parseInt(g('pb-eq-prem-invqty-in',1))||1,
+    price:parseFloat(g('systemCost',0))||0, inverter:g('pb-inverterBrand','tier-1 inverter'), invQty:parseInt(g('pb-eq-prem-invqty-in',1))||1,
     bessKwh:parseFloat(g('pb-eq-bess-kwh-in',0))||0, bessUnits:parseInt(g('pb-eq-bess-units-in',0))||0 });
   localStorage.setItem(PB_TPL_KEY, JSON.stringify(list));
   pbTplRender();
