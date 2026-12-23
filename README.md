@@ -31,20 +31,17 @@ one screen:
 
 ## Tech
 
-- **Vanilla HTML / CSS / JavaScript — no framework, no build step.** Open
-  `index.html` in any browser and it runs. Nothing is sent to a server; all
-  calculations happen in the browser.
-- **Charts** via [Chart.js](https://www.chartjs.org) (the only third-party
-  dependency, vendored in `js/vendor/`).
+- **Vanilla HTML / CSS / JavaScript — no framework, no build step.** The whole
+  app is a single self-contained `index.html` — open it in any browser and it
+  runs. Nothing is sent to a server; all calculations happen in the browser.
+- **Charts, PDF and deck export** via Chart.js, html2canvas, jsPDF and
+  PptxGenJS, loaded from their public CDNs.
 
 ## Project structure
 
 ```
-index.html            markup
-css/styles.css         all styling
-js/app.js              application logic
-js/vendor/chart.min.js third-party charting library
-docs/                  screenshots
+index.html   the entire self-contained application (markup, styles, logic)
+docs/         screenshots
 ```
 
 ## Running it
